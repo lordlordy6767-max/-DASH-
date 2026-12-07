@@ -202,3 +202,115 @@ async def setup_info(interaction: discord.Interaction):
     desc += f"Counting: <#{cfg.get('counting')}> \nTicket Log: <#{cfg.get('ticket_log')}> \nLeaderboard: <#{cfg.get('leaderboard')}> \nLeft Log: <#{cfg.get('left_log')}>"
     await interaction.response.send_message(embed=discord.Embed(title="⚙️ DASH Setup", description=desc or "Nothing set yet", color=0xAA00FF), ephemeral=True)
   
+class ColorButton(discord.ui.Button):
+    def __init__(self, slot: str, role_id: int, emoji: str):
+        super().__init__(label=f"Color {slot}", emoji=emoji, style=discord.ButtonStyle.secondary, custom_id=f"color_{slot}")
+        self.role_id = role_id
+    async def callback(self, interaction: discord.Interaction):
+        role = interaction.guild.get_role(self.role_id)
+        if not role:
+            return await interaction.response.send_message("That role was deleted. Ask an admin to re-link it.", ephemeral=True)
+        for rid in get_color_role_ids(interaction.guild.id):
+            r = interaction.guild.get_role(rid)
+            if r and r in interaction.user.roles and r.id != self.role_id:
+                await interaction.user.remove_roles(r)
+        await interaction.user.add_roles(role)
+        await interaction.response.send_message(f"You got {role.mention}", ephemeral=True)
+
+class ColorView(discord.ui.View):
+    def __init__(self, guild: discord.Guild):
+        super().__init__(timeout=None)
+        d = load(); cfg = d.get("config", {}).get(str(guild.id), {})
+        for slot, rid in cfg.get("color_roles", {}).items():
+            em = cfg.get("color_emojis", {}).get(slot, "🎨")
+            self.add_item(ColorButton(slot, rid, em))
+
+@bot.tree.command(name="colors", description="Post the color roles panel using YOUR roles")
+@app_commands.checks.has_permissions(administrator=True)
+async def colors_cmd(interaction: discord.Interaction):
+    roles = get_color_roles(interaction.guild)
+    if not roles:
+        return await interaction.response.send_message("No color roles set yet. Admins: create roles in Server Settings, then run /set-color-role for each one.", ephemeral=True)
+    d = load(); cfg = d.get("config", {}).get(str(interaction.guild.id), {})
+    e = discord.Embed(title="🎨 Pick Your Color - DASH", description="Click a button to get your color. Only ONE at a time.", color=0xAA00FF)
+    for slot, r in roles:
+        em = cfg.get("color_emojis", {}).get(slot, "🎨")
+        e.add_field(name=f"{em} {r.name}", value="Click to claim", inline=True)
+    await interaction.response.send_message(embed=e, view=ColorView(interaction.guild))
+    m = await interaction.original_response()
+    for slot, r in roles:
+        em = cfg.get("color_emojis", {}).get(slot, "🎨")
+        try: await m.add_reaction(em)
+        except: pass
+
+@bot.event
+async def on_raw_reaction_add(payload):
+    if payload.user_id == bot.user.id or not payload.guild_id: return
+    guild = bot.get_guild(payload.guild_id)
+    if not guild: return
+    d = load(); cfg = d.get("config", {}).get(str(guild.id), {})
+    for slot, em in cfg.get("color_emojis", {}).items():
+        if str(payload.emoji) == em:
+            rid = cfg.get("color_roles", {}).get(slot)
+            role = guild.get_role(rid) if rid else None
+            if not role: return
+            member = guild.get_member(payload.user_id)
+            if not member: return
+            for other_id in get_color_role_ids(guild.id):
+                other = guild.get_role(other_id)
+                if other and other in member.roles and other.id != role.id:
+                    await member.remove_roles(other)
+            await member.add_roles(role)
+
+@bot.tree.command(name="set-counting", description="Set counting channel")
+@app_commands.checks.has_permissions(administrator=True)
+async def set_counting(interaction: discord.Interaction, channel: discord.TextChannel):
+    d = load(); d.setdefault("config", {}).setdefault(str(interaction.guild.id), {})["counting"] = channel.id; save(d)
+    await interaction.response.send_message(f"Counting set to {channel.mention}. Start with 1!")
+
+@bot.event
+async def on_message(message):
+    if message.author.bot or not message.guild: return
+    d = load(); gid = str(message.guild.id); cfg = d.get("config", {}).get(gid, {})
+    if cfg.get("counting") == message.channel.id:
+        try: num = int(message.content.strip())
+        except:
+            try: await message.delete()
+            except: pass
+            return
+        counts = d.setdefault("count", {}); last = d.setdefault("last_counter", {})
+        expected = counts.get(gid, 0) + 1
+        if message.author.id == last.get(gid):
+            await message.delete()
+            await message.channel.send(f"{message.author.mention} no double counting! Reset to 0.")
+            counts[gid] = 0; last[gid] = None; save(d); return
+        if num != expected:
+            await message.channel.send(f"❌ Wrong! Expected **{expected}**. Reset to 0.")
+            counts[gid] = 0; last[gid] = None; save(d); return
+        if num % 10 == 0:
+            roles = get_color_roles(message.guild)
+            if roles:
+                slot, required_role = random.choice(roles)
+                if required_role not in message.author.roles:
+                    await message.delete()
+                    await message.channel.send(f"💣 **COLOR BOMB at {num}!** Only **{required_role.name}** could defuse it. {message.author.mention} had wrong color. Reset to 0!")
+                    counts[gid] = 0; last[gid] = None; save(d); return
+                else:
+                    await message.add_reaction("💣")
+                    await message.channel.send(f"💣 **DEFUSED!** {message.author.mention} defused Bomb {num} with **{required_role.name}**!")
+                    d.setdefault("bombs", {})[str(message.author.id)] = d.get("bombs", {}).get(str(message.author.id), 0) + 1
+        counts[gid] = num; last[gid] = message.author.id; save(d)
+        await message.add_reaction("✅")
+        return
+    await bot.process_commands(message)
+
+@bot.tree.command(name="clone-me", description="DASH clones you for 5 minutes")
+async def clone_me(interaction: discord.Interaction):
+    await interaction.response.send_message("Cloning you... check chat 👀", ephemeral=True)
+    try:
+        wh = await interaction.channel.create_webhook(name=interaction.user.display_name)
+        await wh.send(content=f"Wait... am I the real {interaction.user.display_name} or the clone? 👀", username=interaction.user.display_name, avatar_url=interaction.user.display_avatar.url)
+        await asyncio.sleep(300)
+        await wh.delete()
+    except Exception as e:
+        await interaction.channel.send(f"Couldn't clone (need Manage Webhooks perm): {e}")
