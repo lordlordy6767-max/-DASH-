@@ -474,4 +474,5 @@ async def help_cmd(interaction: discord.Interaction):
     e.add_field(name="💡 How Admins Set It Up", value="1. Create roles in Server Settings\n2. `/set-color-role 1 @Red 🔴` etc\n3. `/set-staff-role @Mod`\n4. `/set-ticket-category 1 Report 🚨` etc\n5. Post panels + set channels", inline=False)
     await interaction.response.send_message(embed=e, ephemeral=True)
 
+keep_alive()
 bot.run(TOKEN)
