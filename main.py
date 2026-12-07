@@ -314,3 +314,164 @@ async def clone_me(interaction: discord.Interaction):
         await wh.delete()
     except Exception as e:
         await interaction.channel.send(f"Couldn't clone (need Manage Webhooks perm): {e}")
+class TicketCategoryButton(discord.ui.Button):
+    def __init__(self, cat):
+        style = discord.ButtonStyle.danger if "report" in cat["name"].lower() else discord.ButtonStyle.primary
+        super().__init__(label=cat["name"], emoji=cat["emoji"], style=style, custom_id=f"ticket_{cat['name']}")
+        self.cat = cat
+    async def callback(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        for ch in guild.text_channels:
+            if f"-ticket-{interaction.user.name.lower()}" in ch.name:
+                return await interaction.response.send_message("You already have a ticket open bro, finish that first.", ephemeral=True)
+        await interaction.response.send_message(f"{self.cat['emoji']} **{self.cat['name']} Ticket** - How urgent?\n🔴 Urgent (pings staff)\n🟡 Normal\n🟢 Chill", ephemeral=True, view=UrgencyView(self.cat["name"], self.cat["emoji"]))
+
+class TicketOpenView(discord.ui.View):
+    def __init__(self, guild_id):
+        super().__init__(timeout=None)
+        for cat in get_ticket_categories(guild_id):
+            self.add_item(TicketCategoryButton(cat))
+
+class UrgencyView(discord.ui.View):
+    def __init__(self, cat, emoji): super().__init__(timeout=60); self.cat=cat; self.emoji=emoji
+    @discord.ui.button(label="Urgent", emoji="🔴", style=discord.ButtonStyle.danger)
+    async def u1(self, i, b): await self.make(i, "Urgent", "🔴", True)
+    @discord.ui.button(label="Normal", emoji="🟡", style=discord.ButtonStyle.primary)
+    async def u2(self, i, b): await self.make(i, "Normal", "🟡", False)
+    @discord.ui.button(label="Chill", emoji="🟢", style=discord.ButtonStyle.success)
+    async def u3(self, i, b): await self.make(i, "Chill", "🟢", False)
+    async def make(self, interaction, urgency, u_emoji, ping_staff):
+        d = load(); guild = interaction.guild; gid = str(guild.id); cfg = d.get("config", {}).get(gid, {})
+        staff_role = get_staff_role(guild)
+        overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False), interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True)}
+        if staff_role: overwrites[staff_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+        ticket_id = len(d.get("tickets", {})) + 1
+        ch = await guild.create_text_channel(name=f"{u_emoji}-ticket-{interaction.user.name.lower()}", overwrites=overwrites)
+        mem_info = d.get("members", {}).get(gid, {}).get(str(interaction.user.id), {})
+        inviter = f"<@{mem_info.get('inviter')}>" if mem_info.get('inviter') else "Unknown"
+        color_roles = get_color_roles(guild)
+        my_color = next((r.name for _, r in color_roles if r in interaction.user.roles), "No color yet")
+        e = discord.Embed(title=f"{self.emoji} Ticket #{ticket_id} - {self.cat}", description=f"**Opened by:** {interaction.user.mention}\n**Color:** {my_color}\n**Invited By:** {inviter}\n**Urgency:** {urgency}\n**Joined:** {interaction.user.joined_at.strftime('%d/%m/%Y') if interaction.user.joined_at else 'Unknown'}", color=0xAA00FF)
+        await ch.send(content=f"{staff_role.mention if staff_role and ping_staff else ''} {interaction.user.mention} staff will be with you!", embed=e, view=TicketControlView(ticket_id, interaction.user.id))
+        d.setdefault("tickets", {})[str(ticket_id)] = {"user": interaction.user.id, "guild": gid, "channel": ch.id, "cat": self.cat, "opened_at": datetime.datetime.now().isoformat(), "claimed_by": None}
+        save(d)
+        await interaction.response.send_message(f"Ticket created! Go to {ch.mention}", ephemeral=True)
+
+class TicketControlView(discord.ui.View):
+    def __init__(self, tid, owner): super().__init__(timeout=None); self.tid=tid; self.owner=owner
+    @discord.ui.button(label="Claim", emoji="✅", style=discord.ButtonStyle.success)
+    async def claim(self, interaction, button):
+        d = load(); t = d["tickets"].get(str(self.tid), {})
+        t["claimed_by"] = interaction.user.id; save(d)
+        await interaction.channel.edit(name=f"✅-claimed-by-{interaction.user.name.lower()}")
+        await interaction.response.send_message(f"{interaction.user.mention} claimed this ticket. You're in good hands!")
+    @discord.ui.button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger)
+    async def close(self, interaction, button):
+        await interaction.response.send_message("Closing... please rate staff 1-5 ⭐", view=RatingView(self.tid, self.owner))
+    @discord.ui.button(label="Add User", emoji="➕", style=discord.ButtonStyle.secondary)
+    async def add(self, interaction, button):
+        await interaction.response.send_message("Use `/ticket-add @user` to add someone.", ephemeral=True)
+
+class RatingView(discord.ui.View):
+    def __init__(self, tid, owner): super().__init__(timeout=120); self.tid=tid; self.owner=owner
+    @discord.ui.button(label="⭐", style=discord.ButtonStyle.secondary)
+    async def r1(self, i, b): await self.rate(i, 1)
+    @discord.ui.button(label="⭐⭐", style=discord.ButtonStyle.secondary)
+    async def r2(self, i, b): await self.rate(i, 2)
+    @discord.ui.button(label="⭐⭐⭐", style=discord.ButtonStyle.secondary)
+    async def r3(self, i, b): await self.rate(i, 3)
+    @discord.ui.button(label="⭐⭐⭐⭐", style=discord.ButtonStyle.secondary)
+    async def r4(self, i, b): await self.rate(i, 4)
+    @discord.ui.button(label="⭐⭐⭐⭐⭐", style=discord.ButtonStyle.secondary)
+    async def r5(self, i, b): await self.rate(i, 5)
+    async def rate(self, interaction, stars):
+        d = load(); t = d["tickets"].get(str(self.tid), {})
+        claimer = t.get("claimed_by")
+        if claimer:
+            d.setdefault("staff_ratings", {}).setdefault(str(claimer), []).append(stars); save(d)
+        msgs = []
+        async for m in interaction.channel.history(limit=200):
+            msgs.append(f"{m.author}: {m.content}")
+        transcript = "\n".join(reversed(msgs))
+        cfg = d.get("config", {}).get(str(interaction.guild.id), {})
+        if cfg.get("ticket_log"):
+            log_ch = interaction.guild.get_channel(cfg["ticket_log"])
+            if log_ch:
+                await log_ch.send(f"🎫 Ticket #{self.tid} closed. Category: {t.get('cat')}. Rated {'⭐'*stars} by <@{self.owner}>. Claimed by <@{claimer}>.")
+                try:
+                    with open(f"ticket-{self.tid}.txt","w", encoding="utf-8") as f: f.write(transcript)
+                    await log_ch.send(file=discord.File(f"ticket-{self.tid}.txt"))
+                except: pass
+        if cfg.get("leaderboard"):
+            lb_ch = interaction.guild.get_channel(cfg["leaderboard"])
+            if lb_ch:
+                ratings = d.get("staff_ratings", {})
+                sorted_staff = sorted(ratings.items(), key=lambda x: sum(x[1])/len(x[1]) if x[1] else 0, reverse=True)[:5]
+                desc = ""
+                for uid, arr in sorted_staff:
+                    avg = sum(arr)/len(arr) if arr else 0
+                    desc += f"<@{uid}> - {avg:.1f} ⭐ ({len(arr)} tickets)\n"
+                await lb_ch.send(embed=discord.Embed(title="🏆 Staff Leaderboard", description=desc or "No ratings yet", color=0xFFD700))
+        try:
+            user = await bot.fetch_user(self.owner)
+            await user.send(f"Your ticket #{self.tid} closed. Thanks for rating {stars} stars!")
+        except: pass
+        await interaction.response.send_message(f"Thanks! Rated {stars} stars. Closing channel in 5s...")
+        await asyncio.sleep(5)
+        try: await interaction.channel.delete()
+        except: pass
+
+@bot.tree.command(name="ticket-panel", description="Post ticket panel using YOUR categories")
+@app_commands.checks.has_permissions(administrator=True)
+async def ticket_panel(interaction: discord.Interaction):
+    cats = get_ticket_categories(str(interaction.guild.id))
+    desc = "Need help? Click below. Fast, private, rated.\n\n"
+    for c in cats: desc += f"{c['emoji']} {c['name']}\n"
+    await interaction.response.send_message(embed=discord.Embed(title="🎫 DASH Tickets", description=desc, color=0xAA00FF), view=TicketOpenView(str(interaction.guild.id)))
+
+@bot.tree.command(name="set-ticket-log", description="Set where closed tickets log")
+@app_commands.checks.has_permissions(administrator=True)
+async def set_ticket_log(interaction: discord.Interaction, channel: discord.TextChannel):
+    d = load(); d.setdefault("config", {}).setdefault(str(interaction.guild.id), {})["ticket_log"] = channel.id; save(d)
+    await interaction.response.send_message(f"✅ Ticket log set to {channel.mention}")
+
+@bot.tree.command(name="set-staff-leaderboard", description="Set staff leaderboard channel")
+@app_commands.checks.has_permissions(administrator=True)
+async def set_lb(interaction: discord.Interaction, channel: discord.TextChannel):
+    d = load(); d.setdefault("config", {}).setdefault(str(interaction.guild.id), {})["leaderboard"] = channel.id; save(d)
+    await interaction.response.send_message(f"✅ Staff leaderboard set to {channel.mention}")
+
+@bot.tree.command(name="set-left-log", description="Set left log channel")
+@app_commands.checks.has_permissions(administrator=True)
+async def set_left_log(interaction: discord.Interaction, channel: discord.TextChannel):
+    d = load(); d.setdefault("config", {}).setdefault(str(interaction.guild.id), {})["left_log"] = channel.id; save(d)
+    await interaction.response.send_message(f"✅ Left log set to {channel.mention}")
+
+@bot.tree.command(name="staff-top", description="See staff leaderboard")
+async def staff_top(interaction: discord.Interaction):
+    d = load(); ratings = d.get("staff_ratings", {})
+    sorted_staff = sorted(ratings.items(), key=lambda x: sum(x[1])/len(x[1]) if x[1] else 0, reverse=True)[:5]
+    desc = ""
+    for uid, arr in sorted_staff:
+        avg = sum(arr)/len(arr) if arr else 0
+        desc += f"<@{uid}> - {avg:.1f} ⭐ ({len(arr)} tickets)\n"
+    await interaction.response.send_message(embed=discord.Embed(title="🏆 Staff Leaderboard", description=desc or "No ratings yet", color=0xFFD700))
+
+@bot.tree.command(name="ticket-add", description="Add user to ticket")
+async def ticket_add(interaction: discord.Interaction, user: discord.User):
+    await interaction.channel.set_permissions(user, view_channel=True, send_messages=True)
+    await interaction.response.send_message(f"Added {user.mention}")
+
+@bot.tree.command(name="help", description="See all DASH commands")
+async def help_cmd(interaction: discord.Interaction):
+    e = discord.Embed(title="⚡ DASH - All Commands", description="Everything DASH can do. Admins set everything up, members just use it.", color=0xAA00FF)
+    e.set_thumbnail(url=bot.user.display_avatar.url)
+    e.add_field(name="🎨 Colors - For Everyone", value="`/colors` - Panel is posted by admin\nClick button OR react to get your color\nYou can only have ONE color at a time", inline=False)
+    e.add_field(name="🔢 Counting + Color Bomb - For Everyone", value="Just count in #counting: 1, 2, 3...\nEvery 10 = COLOR BOMB - only the right color can defuse it\nWrong color = reset to 0", inline=False)
+    e.add_field(name="👯 Fun - For Everyone", value="`/clone-me` - DASH clones you for 5 mins\n`/left` - See last 10 leavers + who invited them\n`/left @user` - Check one person\n`/staff-top` - See best staff by rating", inline=False)
+    e.add_field(name="🎫 Tickets - For Everyone", value="Click a button in #tickets panel\nPick urgency: 🔴 Urgent / 🟡 Normal / 🟢 Chill\nRate staff 1-5 ⭐ when it closes", inline=False)
+    e.add_field(name="⚙️ Setup - Admins Only", value="`/set-color-role` - Link YOUR role to a color slot\n`/remove-color-role` - Unlink a slot\n`/set-staff-role` - Link YOUR staff role\n`/set-ticket-category` - Add YOUR ticket category\n`/remove-ticket-category` - Remove a category\n`/set-counting` - Set counting channel\n`/set-ticket-log` - Set ticket log channel\n`/set-staff-leaderboard` - Set leaderboard channel\n`/set-left-log` - Set left log channel\n`/colors` - Post color panel\n`/ticket-panel` - Post ticket panel\n`/setup-info` - See what's linked\n`/ticket-add @user` - Add someone to a ticket", inline=False)
+    e.add_field(name="💡 How Admins Set It Up", value="1. Create roles in Server Settings\n2. `/set-color-role 1 @Red 🔴` etc\n3. `/set-staff-role @Mod`\n4. `/set-ticket-category 1 Report 🚨` etc\n5. Post panels + set channels", inline=False)
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+bot.run(TOKEN)
